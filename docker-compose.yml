@@ -1,0 +1,90 @@
+name: trace-voice
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      # 国内服务器直连 deb.debian.org / pypi.org 会卡十几分钟以上，默认走阿里云镜像
+      args:
+        APT_MIRROR: ${APT_MIRROR:-mirrors.aliyun.com}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple}
+        BUILD_SHA: ${BUILD_SHA:-unknown}
+    image: trace-voice:${IMAGE_TAG:-latest}
+    env_file: .env
+    environment:
+      FM_DATA_DIR: /app/data
+      HOME: /app
+    volumes:
+      - ./data:/app/data:Z
+      # :z（共享标签）而不是 :Z：:Z 会把 ~/.mm 标成只有"上一次创建的那个容器"
+      # 能读的 MCS 类别，容器重建后新容器会被 SELinux 拒绝读取，凭据全变空。
+      - ${HOME}/.mm:/app/.mm:ro,z
+    expose:
+      - "8000"
+    # 用固定脚本做健康检查：podman-compose 会把内联的 `python -c "..."` 拼成
+    # `/bin/sh -c python' '-c' ...` 而报语法错误，容器就永久 unhealthy。
+    # 另外镜像按 OCI 格式构建时 Dockerfile 的 HEALTHCHECK 会被忽略，这里显式声明。
+    healthcheck:
+      # 用字符串而不是数组：podman-compose 1.0.6 会把数组用 `' '` 拼接，
+      # 生成 `/bin/sh -c python' '...` 这种带引号的坏命令。
+      test: python /app/backend/scripts/healthcheck.py
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  events:
+    image: trace-voice:${IMAGE_TAG:-latest}
+    command: ["python", "-m", "app.feishu.events"]
+    env_file: .env
+    environment:
+      HOME: /app
+      FM_DATA_DIR: /app/data
+    volumes:
+      # :z（共享标签）而不是 :Z：:Z 会把 ~/.mm 标成只有"上一次创建的那个容器"
+      # 能读的 MCS 类别，容器重建后新容器会被 SELinux 拒绝读取，凭据全变空。
+      - ${HOME}/.mm:/app/.mm:ro,z
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    environment:
+      DOMAIN: ${DOMAIN}
+      PORT: ${PORT:-5266}
+    ports:
+      - "${PORT:-5266}:${PORT:-5266}"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - ./deploy/certs:/certs:ro,Z
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  caddy_data:
+  caddy_config:

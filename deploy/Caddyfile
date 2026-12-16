@@ -1,0 +1,17 @@
+https://{$DOMAIN}:{$PORT:5266} {
+	tls /certs/fullchain.pem /certs/privkey.pem
+	encode gzip
+
+	request_body {
+		max_size 120MB
+	}
+
+	reverse_proxy api:8000 {
+		header_up X-Forwarded-Proto https
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

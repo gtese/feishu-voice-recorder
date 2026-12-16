@@ -1,0 +1,888 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Trace Voice</title>
+<script defer src="https://lf1-cdn-tos.bytegoofy.com/goofy/lark/op/h5-js-sdk-1.5.26.js"></script>
+<link rel="stylesheet" href="/static/theme.css">
+<style>#result a{color:var(--primary)}</style>
+</head>
+<body>
+<main>
+  <div class="hero">
+    <div class="brand">
+      <span class="chip-icon" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect x="8" y="8" width="16" height="16" rx="3" fill="#1f6feb" opacity=".92"/>
+          <rect x="12" y="12" width="8" height="8" rx="1.5" fill="#eaf3ff"/>
+          <path d="M16 2v6M16 24v6M2 16h6M24 16h6M6 5l4 4M22 23l4 4M26 5l-4 4M10 23l-4 4" stroke="#4c9aff" stroke-width="1.6" stroke-linecap="round"/>
+          <circle cx="16" cy="16" r="1.6" fill="#1f6feb"/>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <h1>Trace Voice <span class="badge">AI</span></h1>
+        <div class="sub">录音自动转写 · AI 生成会议纪要</div>
+      </div>
+      <a class="nav" href="#records">录音记录 →</a>
+    </div>
+    <div class="meta" id="who" style="margin-top:10px">正在识别身份…</div>
+  </div>
+  <div class="card" id="resume" style="display:none"></div>
+
+  <div class="card" id="recCard">
+    <div class="rec"><span id="dot" class="dot" style="display:none"></span><span id="timer" class="timer">00:00</span></div>
+    <div class="level"><i id="levelBar"></i></div>
+    <div class="meta" id="hint">手机放桌面中央，录音时请保持屏幕常亮；每 30 秒自动保存一段（强退/来电最多丢约 30 秒，锁屏或切后台可能暂停录音）。</div>
+    <div class="row">
+      <button id="btnStart">开始录音</button>
+      <button id="btnStop" class="danger" disabled title="结束并生成纪要">结束生成纪要</button>
+      <button id="btnAbort" class="ghost abort" disabled>放弃退出</button>
+    </div>
+    <div class="log" id="status" style="margin-top:12px"></div>
+    <div class="row" id="retryBox" style="display:none"><button id="btnRetryUpload" class="danger">重试上传本段</button></div>
+  </div>
+
+  <div class="card">
+    <label>会议标题</label>
+    <input id="title" placeholder="自动生成：AI录音-日期-用户名" value="">
+    <div style="margin-top:12px">
+      <label>参会人员（可选，逗号分隔）</label>
+      <input id="people" placeholder="例如：张三、李四" value="">
+    </div>
+    <div class="row">
+      <div>
+        <label>场景</label>
+        <select id="scene">
+          <option value="meeting">内部会议</option>
+          <option value="client">客户沟通</option>
+          <option value="memo">语音速记</option>
+        </select>
+      </div>
+      <div id="uidRow">
+        <label>员工 open_id（POC）</label>
+        <input id="uid" placeholder="demo" value="">
+      </div>
+    </div>
+  </div>
+
+  <div class="card" id="records">
+    <div class="top"><h2 style="margin:0">录音记录</h2>
+      <div style="display:flex;align-items:center;gap:8px"><span class="meta" id="recCount"></span>
+        <button id="btnRefreshRec" class="ghost" style="width:auto;padding:6px 12px;font-size:12px">刷新</button></div>
+    </div>
+    <div class="row" style="margin-top:10px;gap:8px">
+      <select id="recRange" style="max-width:150px">
+        <option value="all">全部时间</option>
+        <option value="today">今天</option>
+        <option value="7">近 7 天</option>
+        <option value="30">近 30 天</option>
+      </select>
+      <input id="recSearch" placeholder="按标题搜索">
+    </div>
+    <div id="recList" style="margin-top:12px"></div>
+  </div>
+
+  <div class="card" id="result" style="display:none"></div>
+
+  <div class="gate" id="gate" style="display:none">
+    <div class="gate-card">
+      <span class="chip-icon" aria-hidden="true">
+        <svg viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <rect x="8" y="8" width="16" height="16" rx="3" fill="#1f6feb" opacity=".92"/>
+          <rect x="12" y="12" width="8" height="8" rx="1.5" fill="#eaf3ff"/>
+          <path d="M16 2v6M16 24v6M2 16h6M24 16h6" stroke="#4c9aff" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </span>
+      <h2 id="gateTitle">请在飞书内打开</h2>
+      <p id="gateMsg">本应用需要登录飞书账号后使用。</p>
+      <button id="btnRelogin">登录飞书</button>
+    </div>
+  </div>
+</main>
+
+<script>
+const API = '/api/v1';
+const SEG_MS = 30 * 1000;
+
+const $ = (s) => document.querySelector(s);
+const uid = () => (($('#uid') && $('#uid').value.trim()) || localStorage.getItem('fm_uid') || 'demo');
+const savedUid = localStorage.getItem('fm_uid') || '';
+if (savedUid && $('#uid') && !$('#uid').value) $('#uid').value = savedUid;
+
+const state = {
+  rid: null, idx: 0, rec: null, running: false, startedAt: 0,
+  tick: null, rotate: null, openId: '', userName: '',
+  mode: 'mock', pending: [], pumping: false, finishing: false, reloginTriedAt: 0,
+};
+localStorage.removeItem('fm_token');  // 会话改为 HttpOnly Cookie，不再把 token 放在 localStorage
+
+/* ---------- 基础 ---------- */
+function escHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function log(msg) {
+  const el = $('#status');
+  el.textContent += msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let toastTimer = null;
+function toast(msg) {
+  let el = document.getElementById('toast');
+  if (!el) { el = document.createElement('div'); el.id = 'toast'; el.className = 'toast'; el.setAttribute('role', 'status'); el.setAttribute('aria-live', 'polite'); document.body.appendChild(el); }
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function fmt(ms) {
+  const s = Math.floor(ms / 1000), m = Math.floor(s / 60);
+  return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+
+/* ---------- 默认标题：日期-时间-人员 ---------- */
+let titleTouched = false;
+const pad2 = (n) => String(n).padStart(2, '0');
+function autoTitle() {
+  const d = new Date();
+  const date = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  const time = pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  const people = ($('#people').value || '').trim() || (state.userName || '').trim();
+  return 'AI录音-' + date + (people ? '-' + people : '');
+}
+$('#title').addEventListener('input', () => { titleTouched = true; });
+$('#people').addEventListener('input', () => { if (!titleTouched) $('#title').value = autoTitle(); });
+
+/* ---------- 登录 ---------- */
+function showGate(title, msg) {
+  $('#gate').style.display = 'grid';
+  $('#gateTitle').textContent = title;
+  $('#gateMsg').textContent = msg;
+  document.body.classList.add('locked');
+}
+function hideGate() {
+  $('#gate').style.display = 'none';
+  document.body.classList.remove('locked');
+}
+async function fetchConfig() {
+  try { return await fetch(API + '/feishu/app-id').then((r) => r.json()); }
+  catch (e) { return { app_id: '', mode: 'mock' }; }
+}
+async function attemptFeishuLogin(appId) {
+  if (!window.h5sdk || !window.tt) throw new Error('NOT_IN_FEISHU');
+  const code = await new Promise((resolve, reject) => {
+    window.h5sdk.error((err) => console.warn('h5sdk error', err));
+    window.h5sdk.ready(() => {
+      const ok = (res) => resolve(res.code);
+      const fail = (err) => reject(new Error('AUTH_FAIL:' + JSON.stringify(err)));
+      if (window.tt.requestAccess) window.tt.requestAccess({ appID: appId, scopeList: [], success: ok, fail });
+      else if (window.tt.requestAuthCode) window.tt.requestAuthCode({ appId: appId, success: ok, fail });
+      else reject(new Error('NO_AUTH_API'));
+    });
+  });
+  const r = await fetch(API + '/auth/feishu-login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code }),
+  });
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.detail || 'LOGIN_FAILED');
+  return data;
+}
+function applyLogin(data) {
+  state.openId = data.open_id;
+  state.userName = data.name || '';
+  if ($('#uid')) $('#uid').value = data.open_id;
+  localStorage.setItem('fm_uid', data.open_id);
+  $('#who').textContent = '已登录：' + (data.name || data.open_id);
+  if (!titleTouched) $('#title').value = autoTitle();
+  hideGate();
+  if (state.pending.length) pump();  // 登录恢复后继续上传未完成分段
+}
+async function ensureLogin() {
+  const cfg = await fetchConfig();
+  state.mode = cfg.mode || 'mock';
+  if (state.mode !== 'real') {
+    $('#uidRow').style.display = '';
+    if (!$('#uid').value) $('#uid').value = localStorage.getItem('fm_uid') || 'demo';
+    $('#who').textContent = '开发模式 · 模拟身份 ' + uid();
+    hideGate();
+    loadRecords();
+    return true;
+  }
+  $('#uidRow').style.display = 'none';
+  if (!cfg.app_id) { showGate('应用未配置', '服务器尚未配置飞书 App ID，请联系管理员。'); return false; }
+  if (!window.h5sdk || !window.tt) {
+    showGate('请在飞书客户端中打开', '本应用需要飞书登录，请从飞书工作台进入「Trace Voice」。');
+    return false;
+  }
+  try {
+    applyLogin(await attemptFeishuLogin(cfg.app_id));
+    loadRecords();
+    return true;
+  } catch (e) {
+    console.warn('飞书登录失败', e);
+    showGate('需要登录飞书', '点击下方按钮登录；登录后录音会自动继续上传。');
+    return false;
+  }
+}
+async function quickRelogin() {
+  const now = Date.now();
+  if (state.mode !== 'real') return false;
+  if (now - state.reloginTriedAt < 5000) return false;
+  state.reloginTriedAt = now;
+  try {
+    const cfg = await fetchConfig();
+    if (!cfg.app_id) return false;
+    applyLogin(await attemptFeishuLogin(cfg.app_id));
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/* ---------- API ---------- */
+async function rawApi(path, opts = {}) {
+  return fetch(API + path, {
+    ...opts,
+    credentials: 'same-origin',
+    headers: { 'X-Employee-Open-Id': uid(), ...(opts.headers || {}) },
+  });
+}
+async function api(path, opts = {}, retried = false) {
+  const r = await rawApi(path, opts);
+  if (r.status === 401) {
+    if (!retried && (await quickRelogin())) return api(path, opts, true);
+    showGate('需要登录飞书', '登录状态已失效，点下方按钮重新登录；录音会继续，恢复后自动上传。');
+    throw new Error('未登录');
+  }
+  if (r.status === 204) return null;
+  if (!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+
+/* ---------- 待上传分段落盘（IndexedDB，刷新/断网不丢） ---------- */
+const IDB_NAME = 'tracevoice-pending';
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('segments')) req.result.createObjectStore('segments'); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function idbTx(mode, fn) {
+  return idbOpen().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('segments', mode);
+    const store = tx.objectStore('segments');
+    const out = fn(store);
+    tx.oncomplete = () => resolve(out && 'result' in out ? out.result : undefined);
+    tx.onerror = () => reject(tx.error);
+  }));
+}
+async function idbPut(key, value) { try { await idbTx('readwrite', (st) => st.put(value, key)); } catch (e) { /* 隐私模式忽略 */ } }
+async function idbDel(key) { try { await idbTx('readwrite', (st) => st.delete(key)); } catch (e) {} }
+async function idbAll() {
+  try {
+    const db = await idbOpen();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction('segments', 'readonly');
+      const req = tx.objectStore('segments').getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  } catch (e) { return []; }
+}
+async function idbClear() { try { await idbTx('readwrite', (st) => st.clear()); } catch (e) {} }
+
+async function restorePending() {
+  const items = await idbAll();
+  if (!items.length) return;
+  const sorted = items.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  state.rid = sorted[0].rid;
+  state.pending = sorted.map((x) => ({ rid: x.rid, idx: x.idx, blob: x.blob, attempts: 0 }));
+  let serverIdxs = [];
+  try {
+    const rec = await api('/recordings/' + state.rid);
+    serverIdxs = rec.segment_indexes || [];
+    const have = new Set([...serverIdxs, ...sorted.map((x) => x.idx)]);
+    const max = Math.max(...have);
+    const gaps = [];
+    for (let i = 0; i <= max; i++) if (!have.has(i)) gaps.push(i);
+    if (gaps.length) {
+      log('⚠️ 检测到录音缺口：第 ' + gaps.map((i) => i + 1).join('、') + ' 段缺失（可能因强退/来电/锁屏导致），已保留现有分段继续续传。');
+    }
+  } catch (e) { /* 网络异常时按本地记录续传 */ }
+  state.idx = Math.max(...serverIdxs, ...sorted.map((x) => x.idx)) + 1;
+  log('检测到 ' + items.length + ' 段未上传的录音，正在自动续传…');
+  queueHint();
+  pump();
+}
+
+/* ---------- 录音（一次授权，分段转存） ---------- */
+function floatToInt16(f) { const s = Math.max(-1, Math.min(1, f)); return s < 0 ? s * 0x8000 : s * 0x7fff; }
+function downsampleTo16k(input, srcRate) {
+  if (srcRate === 16000) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i++) out[i] = floatToInt16(input[i]);
+    return out;
+  }
+  const ratio = srcRate / 16000;
+  const n = Math.floor(input.length / ratio);
+  const out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const start = Math.floor(i * ratio), end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += input[j];
+    out[i] = floatToInt16(end > start ? sum / (end - start) : 0);
+  }
+  return out;
+}
+function encodeWav16k(samples) {
+  const rate = 16000, bytes = 2, channels = 1;
+  const buf = new ArrayBuffer(44 + samples.length * bytes);
+  const v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + samples.length * bytes, true); w(8, 'WAVE');
+  w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, channels, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * channels * bytes, true);
+  v.setUint16(32, channels * bytes, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, samples.length * bytes, true);
+  let o = 44;
+  for (let i = 0; i < samples.length; i++, o += 2) v.setInt16(o, samples[i], true);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+class WavRecorder {
+  constructor() { this.chunks = []; this.samples = 0; this.state = 'idle'; }
+  async start() {
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    let ctx;
+    try { ctx = new AC({ sampleRate: 16000 }); } catch (e) { ctx = new AC(); }
+    this.ctx = ctx;
+    this.srcRate = ctx.sampleRate;
+    this.source = ctx.createMediaStreamSource(this.stream);
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 512;
+    this.source.connect(this.analyser);
+    this.levelBuf = new Uint8Array(this.analyser.fftSize);
+    this.proc = ctx.createScriptProcessor(4096, 1, 1);
+    this.gain = ctx.createGain();
+    this.gain.gain.value = 0;
+    this.proc.onaudioprocess = (e) => {
+      if (this.state !== 'recording') return;
+      const pcm = downsampleTo16k(e.inputBuffer.getChannelData(0), this.srcRate);
+      this.chunks.push(pcm);
+      this.samples += pcm.length;
+    };
+    this.source.connect(this.proc);
+    this.proc.connect(this.gain);
+    this.gain.connect(ctx.destination);
+    this.state = 'recording';
+    log('录音中（麦克风只申请一次，后续分段不再重复弹窗）');
+  }
+  level() {
+    if (!this.analyser) return 0;
+    this.analyser.getByteTimeDomainData(this.levelBuf);
+    let sum = 0;
+    for (let i = 0; i < this.levelBuf.length; i++) { const v = (this.levelBuf[i] - 128) / 128; sum += v * v; }
+    return Math.min(1, Math.sqrt(sum / this.levelBuf.length) * 4);
+  }
+  flush() {
+    if (!this.samples) return null;
+    const out = new Int16Array(this.samples);
+    let o = 0;
+    for (const c of this.chunks) { out.set(c, o); o += c.length; }
+    this.chunks = []; this.samples = 0;
+    return encodeWav16k(out);
+  }
+  async stop() {
+    this.state = 'stopped';
+    try {
+      this.proc.disconnect(); this.source.disconnect(); this.analyser.disconnect(); this.gain.disconnect();
+      this.stream.getTracks().forEach((t) => t.stop());
+    } catch (e) { /* ignore */ }
+    try {
+      // 某些浏览器在页面/网络异常时 ctx.close() 可能长时间不返回，不能让它卡住后续提交
+      await Promise.race([this.ctx.close(), new Promise((r) => setTimeout(r, 1500))]);
+    } catch (e) { /* ignore */ }
+  }
+}
+
+/* ---------- 上传队列（弱网优先录音） ---------- */
+function queueHint() {
+  if (!state.pending.length) return;
+  $('#hint').textContent = '有 ' + state.pending.length + ' 段待上传，录音继续；网络恢复后自动补齐。';
+}
+async function waitOnline() {
+  if (navigator.onLine) return;
+  log('网络已断开，继续录音，恢复后自动上传…');
+  await new Promise((resolve) => {
+    const h = () => { window.removeEventListener('online', h); resolve(); };
+    window.addEventListener('online', h);
+  });
+  log('网络已恢复，继续上传…');
+}
+async function enqueue(idx, blob) {
+  if (!blob || blob.size < 1000) return;
+  const item = { rid: state.rid, idx, blob, attempts: 0 };
+  state.pending.push(item);
+  // 先落 IndexedDB 再上传：页面被杀/断网也不会丢当前段
+  await idbPut(state.rid + ':' + idx, { rid: state.rid, idx, blob, ts: Date.now() });
+  queueHint();
+  pump();
+}
+async function pump() {
+  if (state.pumping || !state.rid) return;
+  state.pumping = true;
+  try {
+    while (state.pending.length) {
+      const item = state.pending[0];
+      try {
+        const fd = new FormData();
+        fd.append('file', item.blob, 'seg_' + item.idx + '.wav');
+        const r = await rawApi('/recordings/' + state.rid + '/segments?idx=' + item.idx, { method: 'POST', body: fd });
+        if (r.status === 401) {
+          if (await quickRelogin()) continue;
+          showGate('需要登录飞书', '登录状态已失效，点下方按钮重新登录；录音会继续，恢复后自动上传。');
+          break;
+        }
+        if (!r.ok) throw new Error(await r.text());
+        state.pending.shift();
+        idbDel(item.rid + ':' + item.idx);
+        log('第 ' + (item.idx + 1) + ' 段已上传');
+        queueHint();
+      } catch (e) {
+        item.attempts += 1;
+        log('第 ' + (item.idx + 1) + ' 段上传失败（第 ' + item.attempts + ' 次），录音继续，稍后自动重试');
+        if (item.attempts >= 3) {
+          $('#retryBox').style.display = 'flex';
+          log('连续 3 次上传失败，请检查网络后点「重试上传本段」。音频已保存在本机，不会丢。');
+          break;
+        }
+        await waitOnline();
+        await sleep(Math.min(15000, 2000 * item.attempts));
+      }
+    }
+  } finally {
+    state.pumping = false;
+    if (!state.pending.length) $('#hint').textContent = '手机放桌面中央，录音时请保持屏幕常亮；每 30 秒自动保存一段（强退/来电最多丢约 30 秒，锁屏或切后台可能暂停录音）。';
+  }
+  if (state.finishing && !state.pending.length) await doFinish();
+}
+
+/* ---------- 会话 ---------- */
+async function createRecording() {
+  return api('/recordings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: $('#title').value.trim() || autoTitle(), scene: $('#scene').value }),
+  });
+}
+function setRecordingButtons(recording) {
+  $('#btnStart').disabled = recording;
+  $('#btnStop').disabled = !recording;
+  $('#btnAbort').disabled = !recording;
+}
+
+function tick() {
+  if (!state.running) return;
+  const elapsed = Date.now() - state.startedAt;
+  $('#timer').textContent = fmt(elapsed);
+  if (state.rec) $('#levelBar').style.width = Math.round(state.rec.level() * 100) + '%';
+  if (elapsed > 3 * 3600 * 1000) {
+    log('已录满 3 小时，自动结束并生成纪要。');
+    stopSession();
+    return;
+  }
+  if (elapsed > 2 * 3600 * 1000 && !state.longWarned) {
+    state.longWarned = true;
+    log('已录制 2 小时，请注意手机电量与存储；最长支持 3 小时自动结束。');
+  }
+}
+async function rotateSegment() {
+  if (!state.running || !state.rec) return;
+  const blob = state.rec.flush();
+  await enqueue(state.idx++, blob);
+  if (state.running) state.rotate = setTimeout(rotateSegment, SEG_MS);
+}
+let wakeLock = null;
+async function acquireWakeLock() {
+  try {
+    if ('wakeLock' in navigator) {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    }
+  } catch (e) { /* 忽略 */ }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && state.running && state.rec) {
+    // 切后台/锁屏前立即落盘当前缓冲，缩小可能丢失的区间
+    const blob = state.rec.flush();
+    if (blob) {
+      clearTimeout(state.rotate);
+      enqueue(state.idx++, blob);
+      state.rotate = setTimeout(rotateSegment, SEG_MS);
+    }
+  }
+  if (document.visibilityState === 'visible' && state.running && !wakeLock) acquireWakeLock();
+});
+window.addEventListener('pagehide', () => {
+  if (state.running && state.rec) {
+    const blob = state.rec.flush();
+    if (blob) enqueue(state.idx++, blob);
+  }
+});
+
+async function startSession() {
+  if (state.starting || state.running) return;
+  state.starting = true;
+  try { await _startSession(); } finally { state.starting = false; }
+}
+async function _startSession() {
+  $('#result').style.display = 'none';
+  $('#status').textContent = '';
+  if (!titleTouched || !$('#title').value.trim()) $('#title').value = autoTitle();
+  const rec = await createRecording();
+  state.rid = rec.id; state.idx = 0; state.pending = []; state.finishing = false;
+  idbClear();
+  localStorage.setItem('fm_rid', rec.id);
+  log('已创建录音会话：' + rec.id);
+  setRecordingButtons(true);
+  state.rec = new WavRecorder();
+  await state.rec.start();
+  acquireWakeLock();
+  state.running = true;
+  state.startedAt = Date.now();
+  $('#dot').style.display = 'inline-block';
+  state.tick = setInterval(tick, 500);
+  state.rotate = setTimeout(rotateSegment, SEG_MS);
+}
+
+async function stopSession() {
+  if (state.stopping) return;
+  state.stopping = true;
+  try { await _stopSession(); } finally { state.stopping = false; }
+}
+async function _stopSession() {
+  const elapsed = Date.now() - (state.startedAt || Date.now());
+  if (elapsed < 3000 && !confirm('录音不到 3 秒，确定结束吗？')) return;
+  state.running = false;
+  state.finishing = true;
+  clearTimeout(state.rotate);
+  clearInterval(state.tick);
+  if (wakeLock) { try { await wakeLock.release(); } catch (e) {} wakeLock = null; }
+  $('#dot').style.display = 'none';
+  setRecordingButtons(false);
+  const blob = state.rec.flush();
+  const stopping = state.rec.stop();
+  enqueue(state.idx++, blob);
+  log('录音结束，处理中…');
+  if (!state.pending.length) await doFinish();
+  else log('等待 ' + state.pending.length + ' 段上传完成后自动生成纪要…');
+  stopping.catch(() => {});
+}
+
+async function doFinish() {
+  state.finishing = false;
+  try {
+    const cur = await api('/recordings/' + state.rid);
+    if (cur.gaps && cur.gaps.length) {
+      log('提示：第 ' + cur.gaps.map((i) => i + 1).join('、') + ' 段缺失，纪要将基于已上传部分生成。');
+    }
+    await api('/recordings/' + state.rid + '/finish', { method: 'POST' });
+    localStorage.removeItem('fm_rid');
+    idbClear();
+    poll();
+  } catch (e) {
+    log('提交失败：' + e.message);
+    state.finishing = true;
+  }
+}
+
+const STAGES = {
+  queued: ['排队中', 10], transcribing: ['转写中（含说话人分离）', 35],
+  transcribed: ['转写完成，准备生成纪要', 55], summarizing: ['生成纪要中', 75],
+};
+function elapsedText(iso) {
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!isFinite(ms) || ms < 0) return '';
+  const s = Math.floor(ms / 1000);
+  return Math.floor(s / 60) + ' 分 ' + (s % 60) + ' 秒';
+}
+function renderActive(rec) {
+  const [label, pct] = STAGES[rec.status] || [rec.status, 5];
+  const attempt = (rec.attempt_count > 1 || rec.error)
+    ? '<div class="meta">第 ' + rec.attempt_count + '/' + rec.max_attempts + ' 次尝试' +
+      (rec.error ? '：' + escHtml(rec.error) : '') + '</div>'
+    : '';
+  const retry = rec.next_retry_at ? '<div class="meta">自动重试时间：' + new Date(rec.next_retry_at).toLocaleTimeString('zh-CN') + '</div>' : '';
+  $('#result').style.display = 'block';
+  $('#result').innerHTML = '<h1>' + escHtml(rec.title) + '</h1>' +
+    '<div class="meta">' + label + ' · 已耗时 ' + elapsedText(rec.created_at) + ' · ' + rec.segment_count + ' 段</div>' + attempt + retry +
+    '<div style="height:8px;background:#e5e7eb;border-radius:4px;margin:10px 0"><div style="height:8px;width:' + pct + '%;background:#3b82f6;border-radius:4px"></div></div>' +
+    '<div class="meta">可以关闭页面，后台会继续处理；完成后在下方「录音记录」中查看。' +
+    (rec.cancel_requested ? ' 正在取消…' : '') + '</div>' +
+    '<div class="row"><button id="btnCancel" class="ghost">' + (rec.cancel_requested ? '取消中…' : '取消这个任务') + '</button></div>';
+  const btn = document.getElementById('btnCancel');
+  if (btn) btn.onclick = async () => {
+    btn.disabled = true;
+    try { await api('/recordings/' + rec.id + '/cancel', { method: 'POST' }); toast('已请求取消'); poll(); }
+    catch (e) { toast('取消失败：' + e.message); btn.disabled = false; }
+  };
+}
+async function poll() {
+  if (!state.rid) return;
+  clearTimeout(state.pollTimer);
+  let rec;
+  try { rec = await api('/recordings/' + state.rid); }
+  catch (e) { log('查询状态失败：' + e.message); state.pollTimer = setTimeout(poll, 4000); return; }
+  log('状态：' + rec.status);
+  if (STAGES[rec.status]) {
+    renderActive(rec);
+    state.pollTimer = setTimeout(poll, 2500);
+    return;
+  }
+  if (rec.status === 'done') {
+    $('#result').style.display = 'block';
+    const s = rec.summary || {};
+    const docBtn = rec.doc_url ? '<p><a href="' + rec.doc_url + '" target="_blank" rel="noopener">打开飞书文档</a></p>' : '';
+    const attemptInfo = rec.attempt_count > 1 ? '<div class="meta">共尝试 ' + rec.attempt_count + ' 次</div>' : '';
+    const cardWarn = rec.feishu_status === 'failed'
+      ? '<div class="meta" style="color:#f04438;margin-top:8px">飞书卡片未发送。</div>' +
+        '<div class="row"><button id="btnResend" class="ghost">重新发送卡片</button></div>'
+      : '';
+    $('#result').innerHTML = '<h1>' + escHtml(rec.title) + '</h1>' +
+      '<div class="meta">时长 ' + Math.round(rec.duration_sec) + ' 秒 · ' + rec.segment_count + ' 段</div>' + attemptInfo +
+      '<p>' + escHtml(s.summary || '') + '</p>' + docBtn + cardWarn +
+      '<div class="row"><button id="btnOpenDetail">打开纪要页</button></div>' +
+      '<div class="row"><button id="btnResultShare" class="ghost">复制组织内链接（需登录）</button></div>' +
+      '<div class="meta">纪要页是这个录音的主结果页，后续编辑与最新版本都在那里。</div>';
+    document.getElementById('btnOpenDetail').onclick = () => { location.href = '/d/' + rec.id; };
+    if (document.getElementById('btnResultShare')) {
+      document.getElementById('btnResultShare').onclick = async (ev) => {
+        ev.target.disabled = true;
+        try {
+          const data = await api('/recordings/' + rec.id + '/share');
+          await navigator.clipboard.writeText(data.url);
+          toast('已复制组织内链接（需登录）');
+        } catch (e) {
+          toast('复制失败，请到详情页复制');
+        }
+        ev.target.disabled = false;
+      };
+    }
+    if (document.getElementById('btnResend')) {
+      document.getElementById('btnResend').onclick = async (ev) => {
+        ev.target.disabled = true;
+        try { await api('/recordings/' + rec.id + '/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); toast('已重新发送'); }
+        catch (e) { toast('发送失败：' + e.message); ev.target.disabled = false; }
+      };
+    }
+    setRecordingButtons(false);
+    loadRecords();
+    return;
+  }
+  if (rec.status === 'failed' || rec.status === 'canceled') {
+    $('#result').style.display = 'block';
+    const title = rec.status === 'failed' ? '处理失败' : '任务已取消';
+    const attempts = '<div class="meta">已尝试 ' + rec.attempt_count + ' 次，上限 ' + rec.max_attempts + ' 次</div>';
+    const next = rec.status === 'failed'
+      ? '<div class="meta">下一步：可点「重试」重新转写与生成纪要；若反复失败请联系管理员查看 /api/v1/ops/health。</div>'
+      : '<div class="meta">下一步：点「重试」会重新排队处理已有分段。</div>';
+    $('#result').innerHTML = '<h1>' + title + '</h1><p class="meta">' + escHtml(rec.error) + '</p>' + attempts + next +
+      '<div class="row"><button id="btnRetry">重试</button></div>';
+    document.getElementById('btnRetry').onclick = async (ev) => {
+      ev.target.disabled = true;
+      $('#result').innerHTML = '<div class="meta">已重新排队…</div>';
+      try {
+        await api('/recordings/' + state.rid + '/retry', { method: 'POST' });
+        poll();
+      } catch (e) {
+        toast('重试失败：' + e.message);
+        poll();
+      }
+    };
+    setRecordingButtons(false);
+    return;
+  }
+  state.pollTimer = setTimeout(poll, 2500);
+}
+
+/* ---------- 断点续录 ---------- */
+async function checkResume() {
+  const rid = localStorage.getItem('fm_rid');
+  if (!rid) return;
+  try {
+    const rec = await api('/recordings/' + rid);
+    if (rec.status === 'recording' && rec.segment_count > 0) {
+      const box = $('#resume');
+      box.style.display = 'block';
+      box.innerHTML = '<div class="meta">上次有一段未完成的录音</div>' +
+        '<div style="font-weight:600;margin:4px 0 10px">' + escHtml(rec.title) + ' · 已上传 ' + rec.segment_count + ' 段</div>' +
+        '<div class="row"><button id="btnResume">继续录音</button><button id="btnIgnore" class="ghost">忽略</button></div>';
+      document.getElementById('btnResume').onclick = () => { box.style.display = 'none'; startResume(rec); };
+      document.getElementById('btnIgnore').onclick = () => { localStorage.removeItem('fm_rid'); box.style.display = 'none'; };
+    } else {
+      localStorage.removeItem('fm_rid');
+    }
+  } catch (e) { localStorage.removeItem('fm_rid'); }
+}
+async function startResume(rec) {
+  state.rid = rec.id;
+  state.idx = rec.next_segment_index || rec.segment_count || 0;
+  state.pending = [];
+  $('#result').style.display = 'none';
+  $('#status').textContent = '';
+  log('继续录音：' + rec.id + '，从第 ' + (state.idx + 1) + ' 段开始');
+  setRecordingButtons(true);
+  state.rec = new WavRecorder();
+  await state.rec.start();
+  acquireWakeLock();
+  state.running = true;
+  state.startedAt = Date.now();
+  $('#dot').style.display = 'inline-block';
+  state.tick = setInterval(tick, 500);
+  state.rotate = setTimeout(rotateSegment, SEG_MS);
+}
+
+/* ---------- 录音记录 ---------- */
+let RECS = [];
+async function loadRecords() {
+  const box = $('#recList');
+  if (!RECS.length) box.innerHTML = '<div class="empty">加载中…</div>';
+  try { RECS = await api('/recordings'); } catch (e) { RECS = []; }
+  renderRecords();
+}
+$('#btnRefreshRec').addEventListener('click', () => loadRecords());
+function hoursAgo(iso) { return (Date.now() - new Date(iso).getTime()) / 3600000; }
+function renderRecords() {
+  const range = $('#recRange').value;
+  const q = $('#recSearch').value.trim().toLowerCase();
+  const list = RECS.filter((r) => {
+    if (q && !(r.title || '').toLowerCase().includes(q)) return false;
+    if (range === 'all') return true;
+    if (range === 'today') return new Date(r.created_at).toDateString() === new Date().toDateString();
+    return hoursAgo(r.created_at) <= Number(range) * 24;
+  });
+  $('#recCount').textContent = list.length ? list.length + ' 条' : '';
+  if (!list.length) { $('#recList').innerHTML = '<div class="empty">暂无录音记录</div>'; return; }
+  $('#recList').innerHTML = list.map((r) => {
+    const d = new Date(r.created_at);
+    const when = isNaN(d) ? r.created_at : d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const dur = r.duration_sec ? Math.round(r.duration_sec / 60 * 10) / 10 + ' 分钟' : '';
+    const label = { done: '已完成', failed: '失败', recording: '录音中', queued: '排队中', transcribing: '转写中', summarizing: '生成纪要' }[r.status] || r.status;
+    return '<div class="rec-item"><div class="rec-main">' +
+      '<a class="rec-title" href="/d/' + r.id + '">' + escHtml(r.title) + '</a>' +
+      '<div class="rec-meta">' + when + (dur ? ' · ' + dur : '') + ' · ' + label + '</div></div>' +
+      '<button class="ghost rec-del" data-id="' + r.id + '">移除</button></div>';
+  }).join('');
+  clearTimeout(window.__recRefresh);
+  if (list.some((r) => ['queued', 'transcribing', 'summarizing', 'recording'].includes(r.status))) {
+    window.__recRefresh = setTimeout(async () => { await loadRecords(); }, 15000);
+  }
+  document.querySelectorAll('.rec-del').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('移除这条录音记录？音频与纪要将一并删除。')) return;
+      btn.disabled = true;
+      try { await api('/recordings/' + btn.dataset.id, { method: 'DELETE' }); }
+      catch (e) { toast('移除失败：' + e.message); btn.disabled = false; return; }
+      await loadRecords();
+    };
+  });
+}
+$('#recRange').addEventListener('change', renderRecords);
+function renderSearchHits(hits) {
+  $('#recCount').textContent = hits.length ? hits.length + ' 条' : '';
+  if (!hits.length) { $('#recList').innerHTML = '<div class="empty">未找到匹配的纪要</div>'; return; }
+  const labels = { done: '已完成', failed: '失败', canceled: '已取消', recording: '录音中', queued: '排队中', transcribing: '转写中', summarizing: '生成纪要' };
+  $('#recList').innerHTML = hits.map((h) => '<div class="rec-item"><div class="rec-main">' +
+    '<a class="rec-title" href="/d/' + h.id + '">' + escHtml(h.title) + '</a>' +
+    '<div class="rec-meta">' + (labels[h.status] || h.status) + '</div>' +
+    (h.snippet ? '<div class="rec-snippet">…' + escHtml(h.snippet) + '…</div>' : '') +
+    '</div></div>').join('');
+}
+let searchTimer = null;
+let searchSeq = 0;
+$('#recSearch').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  const q = $('#recSearch').value.trim();
+  if (!q) { renderRecords(); return; }
+  const seq = ++searchSeq;
+  searchTimer = setTimeout(async () => {
+    try {
+      const hits = await api('/search?q=' + encodeURIComponent(q));
+      if (seq !== searchSeq || $('#recSearch').value.trim() !== q) return;
+      renderSearchHits(hits);
+    } catch (e) { toast('搜索失败：' + e.message); }
+  }, 250);
+});
+
+/* ---------- 放弃退出 ---------- */
+async function abortSession() {
+  if (!state.running && !state.rid) return;
+  if (!confirm('放弃本次录音？已录内容不会生成纪要，且会被删除。')) return;
+  state.running = false;
+  clearTimeout(state.rotate);
+  clearInterval(state.tick);
+  state.finishing = false;
+  if (wakeLock) { try { await wakeLock.release(); } catch (e) {} wakeLock = null; }
+  const rid = state.rid;
+  try { if (state.rec) await state.rec.stop(); } catch (e) {}
+  state.pending = [];
+  idbClear();
+  localStorage.removeItem('fm_rid');
+  state.rid = null; state.idx = 0;
+  $('#dot').style.display = 'none';
+  $('#levelBar').style.width = '0%';
+  $('#timer').textContent = '00:00';
+  $('#status').textContent = '已放弃本次录音';
+  $('#result').style.display = 'none';
+  setRecordingButtons(false);
+  if (rid) { try { await api('/recordings/' + rid, { method: 'DELETE' }); } catch (e) { /* 忽略 */ } }
+  toast('已放弃本次录音');
+  try { if (window.tt && window.tt.closeWindow) window.tt.closeWindow({}); } catch (e) {}
+}
+
+/* ---------- 事件与初始化 ---------- */
+$('#btnStart').onclick = async () => {
+  try { await startSession(); }
+  catch (e) {
+    const name = (e && e.name) || '';
+    const hint = name === 'NotAllowedError' ? '麦克风权限被拒绝：请在浏览器/飞书设置里允许麦克风后重试。'
+      : name === 'NotFoundError' ? '没有找到麦克风设备。'
+      : name === 'NotReadableError' ? '麦克风被其他应用占用，关闭录音类应用后重试。'
+      : e.message;
+    log('启动失败：' + hint);
+    $('#btnStart').disabled = false;
+  }
+};
+$('#btnStop').onclick = stopSession;
+$('#btnAbort').onclick = abortSession;
+$('#btnRetryUpload').onclick = async () => {
+  $('#retryBox').style.display = 'none';
+  const item = state.pending[0];
+  if (item) item.attempts = 0;
+  await pump();
+};
+$('#btnRelogin').onclick = () => ensureLogin();
+window.addEventListener('online', () => { if (state.pending.length) pump(); });
+window.addEventListener('beforeunload', (e) => {
+  if (state.running) {
+    e.preventDefault();
+    e.returnValue = '正在录音，离开会中断当前录音（最多可能丢约 30 秒；已保存分段不会丢）。';
+  }
+});
+
+window.addEventListener('load', () => {
+  if (!$('#title').value) $('#title').value = autoTitle();
+  ensureLogin().then(() => { restorePending(); checkResume(); loadRecords(); });
+});
+
+</script>
+</body>
+</html>
